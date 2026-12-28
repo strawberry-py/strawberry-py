@@ -4,7 +4,9 @@ import importlib
 import os
 from typing import List
 
+import psycopg
 from sqlalchemy import Engine, String, create_engine, inspect
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 from pie.cli import COLOR
@@ -26,6 +28,35 @@ class Database:
 
 database = Database()
 session: Session = sessionmaker(database.db, future=True)()
+
+
+def is_database_error(error: BaseException | None) -> bool:
+    """Return True if the error (or anything in its cause chain) is a DB error."""
+    while error is not None:
+        if isinstance(error, (SQLAlchemyError, psycopg.Error)):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
+def format_cause_chain(error: BaseException) -> str:
+    """Format the error and all its causes, one per line, with a hint
+    when the error is only a follow-up of an earlier failed statement."""
+    lines = []
+    seen = set()
+    cause: BaseException | None = error
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        lines.extend(f"{type(cause).__name__}: {cause}".split("\n"))
+        cause = cause.__cause__ or cause.__context__
+
+    text = "\n".join(lines)
+    if "InFailedSqlTransaction" in text:
+        text += (
+            "\nNOTE: This is a secondary error. An earlier statement in the same "
+            "transaction failed; look for the first error above this entry."
+        )
+    return text
 
 
 class DatabaseVersion(database.base):

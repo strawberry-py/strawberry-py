@@ -193,20 +193,55 @@ class Errors(commands.Cog):
         if type(error) in IGNORED_EXCEPTIONS:
             return
 
-        # Exception handling
-        title, content, ignore_traceback = await Errors.handle_exceptions(itx, error)
+        # A failed statement leaves the shared session aborted; reset it first so
+        # the handler's own DB lookups (e.g. translations) cannot fail.
+        try:
+            if database.is_database_error(error):
+                database.session.rollback()
 
-        # Exception logging
-        await Errors.handle_log(
-            itx,
-            error,
-            title=title,
-            content=content,
-            ignore_traceback=ignore_traceback,
-        )
+            # Exception handling
+            title, content, ignore_traceback = await Errors.handle_exceptions(
+                itx, error
+            )
+
+            # Exception logging
+            await Errors.handle_log(
+                itx,
+                error,
+                title=title,
+                content=content,
+                ignore_traceback=ignore_traceback,
+            )
+        except Exception as handler_exc:
+            # The handler itself failed. Never lose the original error.
+            await Errors.log_handler_failure(error, handler_exc)
+            return
 
         if not ignore_traceback:
             await self.send_error_meme()
+
+    @staticmethod
+    async def log_handler_failure(error: Exception, handler_exc: Exception) -> None:
+        """Log the original error when error handling itself failed."""
+        try:
+            database.session.rollback()
+            await bot_log.critical(
+                None,
+                None,
+                "Error handler failed with "
+                f"{type(handler_exc).__name__}: {handler_exc}\n"
+                "Original error:\n"
+                + "\n".join(
+                    f"| {line}"
+                    for line in database.format_cause_chain(error).split("\n")
+                ),
+                exception=error,
+            )
+        except Exception as log_exc:
+            # Last resort, the logger itself is broken
+            print(
+                f"Error handler failed: {handler_exc!r}; original: {error!r}; {log_exc!r}"
+            )
 
     @commands.Cog.listener()
     async def on_command_error(
@@ -231,16 +266,25 @@ class Errors(commands.Cog):
             return
 
         # Exception handling
-        title, content, ignore_traceback = await Errors.handle_exceptions(ctx, error)
+        try:
+            if database.is_database_error(error):
+                database.session.rollback()
 
-        # Exception logging
-        await Errors.handle_log(
-            ctx,
-            error,
-            title=title,
-            content=content,
-            ignore_traceback=ignore_traceback,
-        )
+            title, content, ignore_traceback = await Errors.handle_exceptions(
+                ctx, error
+            )
+
+            # Exception logging
+            await Errors.handle_log(
+                ctx,
+                error,
+                title=title,
+                content=content,
+                ignore_traceback=ignore_traceback,
+            )
+        except Exception as handler_exc:
+            await Errors.log_handler_failure(error, handler_exc)
+            return
 
         if not ignore_traceback:
             await self.send_error_meme()
@@ -268,7 +312,7 @@ class Errors(commands.Cog):
         if isinstance(error, discord.DiscordException):
             return await Errors.handle_DiscordException(utx, error)
 
-        if isinstance(error, sqlalchemy.exc.SQLAlchemyError):
+        if database.is_database_error(error):
             return await Errors.handle_DatabaseException(utx, error)
 
         if isinstance(error, git.exc.GitError):
@@ -352,12 +396,13 @@ class Errors(commands.Cog):
                 Whether to ignore traceback in the log.
         """
         database.session.rollback()
-        database.session.commit()
         await bot_log.critical(
             None,
             None,
             "strawberry.py database session rolled back. The bubbled-up cause is:\n"
-            + "\n".join([f"| {line}" for line in str(error).split("\n")]),
+            + "\n".join(
+                [f"| {line}" for line in database.format_cause_chain(error).split("\n")]
+            ),
         )
 
         return (
@@ -1331,13 +1376,19 @@ class Errors(commands.Cog):
         # Tracebacks are logged, this is good enough.
         original_error = None
 
+        # Keep DB errors wrapped, so they reach the DB handler (rollback + log)
+        if isinstance(error, sqlalchemy.exc.SQLAlchemyError):
+            return error
+
         if getattr(error, "original", None):
             original_error = error.original
         elif getattr(error, "__cause__", None):
             original_error = error.__cause__
 
         if original_error:
-            if not isinstance(error, discord.DiscordException):
+            if database.is_database_error(original_error):
+                error = original_error
+            elif not isinstance(error, discord.DiscordException):
                 error = original_error
             elif isinstance(original_error, git.exc.GitError):
                 error = original_error
