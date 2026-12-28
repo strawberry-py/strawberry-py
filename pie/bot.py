@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import datetime
 import importlib
 import os
@@ -9,8 +10,6 @@ import traceback
 from enum import Enum
 from functools import partial
 from typing import Optional
-
-import sqlalchemy
 
 import discord
 from discord import app_commands
@@ -104,6 +103,7 @@ class Strawberry(commands.Bot):
                 signal.SIGTERM, partial(self.handle_signal, "received SIGTERM")
             )
         await super().setup_hook()
+        self.loop.set_exception_handler(self._handle_loop_exception)
 
     def handle_signal(self, signal_name: str) -> None:
         """Create task to close the bot when interrupt signals are raised.
@@ -180,28 +180,64 @@ class Strawberry(commands.Bot):
         :param error: The exception that was raised
         :param source: Optional source identifier where the error occurred
         """
-        if isinstance(error, sqlalchemy.exc.SQLAlchemyError):
-            database.session.rollback()
-            database.session.commit()
-            await self.bot_log.critical(
-                None,
-                None,
-                "strawberry.py database session rolled back. The bubbled-up cause is:\n"
-                + "\n".join([f"| {line}" for line in str(error).split("\n")]),
+        try:
+            if database.is_database_error(error):
+                database.session.rollback()
+                await self.bot_log.critical(
+                    None,
+                    None,
+                    "strawberry.py database session rolled back. "
+                    "The bubbled-up cause is:\n"
+                    + "\n".join(
+                        [
+                            f"| {line}"
+                            for line in database.format_cause_chain(error).split("\n")
+                        ]
+                    ),
+                )
+            else:
+                await self.bot_log.critical(
+                    None,
+                    None,
+                    (
+                        "Uncaught error bubbled-up.\n"
+                        + (f"Source: {source}.\n" if source else "")
+                        + "Traceback: \n"
+                        + str(error)
+                        + "\n"
+                        + "\n".join(traceback.format_tb(error.__traceback__))
+                    ),
+                )
+        except Exception as log_exc:
+            # Logging must never raise; fall back to stderr
+            print(
+                f"Failed to log error {error!r} (source: {source}): {log_exc!r}",
+                file=sys.stderr,
             )
-        else:
-            await self.bot_log.critical(
-                None,
-                None,
-                (
-                    "Uncaught error bubbled-up.\n"
-                    + (f"Source: {source}.\n" if source else "")
-                    + "Traceback: \n"
-                    + str(error)
-                    + "\n"
-                    + "\n".join(traceback.format_tb(error.__traceback__))
-                ),
-            )
+
+    def _handle_loop_exception(self, loop, context: dict) -> None:
+        """Route exceptions that would end up as 'Task exception was never
+        retrieved' (or similar) into the bot log.
+
+        Always falls back to the default handler when it cannot do better.
+        """
+        error = context.get("exception")
+        if (
+            error is None
+            or isinstance(error, asyncio.CancelledError)
+            or loop.is_closed()
+        ):
+            loop.default_exception_handler(context)
+            return
+
+        def schedule() -> None:
+            loop.create_task(self.handle_error(error, source=context.get("message")))
+
+        try:
+            # May be called from any thread (e.g. garbage collection)
+            loop.call_soon_threadsafe(schedule)
+        except RuntimeError:
+            loop.default_exception_handler(context)
 
     async def on_error(self, event, *args, **kwargs):
         error_type, error, tb = sys.exc_info()
